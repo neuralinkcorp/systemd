@@ -3,6 +3,9 @@
 #include <sys/mount.h>
 #include <unistd.h>
 
+#include "sd-json.h"
+#include "sd-varlink.h"
+
 #include "acl-util.h"
 #include "cgroup.h"
 #include "creds-util.h"
@@ -36,6 +39,7 @@
 #include "strv.h"
 #include "unit.h"
 #include "user-util.h"
+#include "xattr-util.h"
 
 #define CREDENTIALS_WORKSPACE_DIRECTORY "systemd/temporary-credentials"
 
@@ -650,6 +654,114 @@ static int load_credential_glob(
         return 0;
 }
 
+static int credential_source_is_varlink(int dir_fd, const char *path) {
+        _cleanup_free_ char *role = NULL;
+        int r;
+
+        r = getxattr_at_malloc(dir_fd, path, "user.varlink", AT_SYMLINK_FOLLOW, &role, /* ret_size= */ NULL);
+        if (ERRNO_IS_NEG_XATTR_ABSENT(r))
+                return false;
+        if (r < 0)
+                return r;
+
+        return streq(role, "entrypoint");
+}
+
+static int acquire_credential_varlink(
+                int dir_fd,
+                const char *path,
+                const char *bind_name,
+                const char *id,
+                size_t size_max,
+                ReadFullFileFlags flags,
+                char **ret,
+                size_t *ret_size) {
+
+        _cleanup_(sd_varlink_unrefp) sd_varlink *vl = NULL;
+        _cleanup_close_ int fd = -EBADF, input_fd = -EBADF;
+        _cleanup_fclose_ FILE *f = NULL;
+        sd_json_variant *reply = NULL;
+        const char *error_id = NULL;
+        union sockaddr_union bsa;
+        int r;
+
+        assert(path);
+        assert(bind_name);
+        assert(id);
+        assert(ret);
+        assert(ret_size);
+
+        fd = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0);
+        if (fd < 0)
+                return -errno;
+
+        /* Bind to the same abstract socket name as for plain stream sockets, so that providers can
+         * identify the requesting unit via getpeername() either way. */
+        r = sockaddr_un_set_path(&bsa.un, bind_name);
+        if (r < 0)
+                return r;
+
+        if (bind(fd, &bsa.sa, r) < 0)
+                return -errno;
+
+        r = connect_unix_path(fd, dir_fd, path);
+        if (r < 0)
+                return r;
+
+        r = sd_varlink_connect_fd(&vl, fd);
+        if (r < 0)
+                return r;
+        TAKE_FD(fd);
+
+        r = sd_varlink_call_and_upgradebo(
+                        vl,
+                        "io.systemd.ResourceProvider.AcquireResource",
+                        &reply,
+                        &error_id,
+                        &input_fd,
+                        /* ret_output_fd= */ NULL,
+                        SD_JSON_BUILD_PAIR_STRING("name", id));
+        if (r < 0)
+                return r;
+        if (streq_ptr(error_id, "io.systemd.ResourceProvider.NoSuchResource"))
+                return -ENOENT;
+        if (error_id) {
+                log_debug("Credential provider '%s' failed to provide credential '%s': %s", path, id, error_id);
+                return sd_varlink_error_to_errno(error_id, reply);
+        }
+
+        uint64_t size = UINT64_MAX;
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "size", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64, 0, 0 },
+                {},
+        };
+
+        r = sd_json_dispatch(reply, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &size);
+        if (r < 0)
+                return r;
+
+        r = take_fdopen_unlocked(&input_fd, "r", &f);
+        if (r < 0)
+                return r;
+
+        _cleanup_(erase_and_freep) char *data = NULL;
+        size_t n;
+        r = read_full_stream_full(f, path, UINT64_MAX, size_max, flags, &data, &n);
+        if (r < 0)
+                return r;
+
+        /* With UNBASE64 the announced size is that of the encoded data, and decryption authenticates it
+         * anyway, hence only check for truncation for plain credentials. */
+        if (size != UINT64_MAX && !FLAGS_SET(flags, READ_FULL_FILE_UNBASE64) && size != n)
+                return log_debug_errno(SYNTHETIC_ERRNO(EIO),
+                                       "Credential provider '%s' announced %" PRIu64 " bytes for credential '%s', but sent %zu.",
+                                       path, size, id, n);
+
+        *ret = TAKE_PTR(data);
+        *ret_size = n;
+        return 0;
+}
+
 static int load_credential(
                 LoadCredentialArguments *args,
                 const char *id,
@@ -741,15 +853,19 @@ static int load_credential(
                         if (r != -ENOENT)
                                 break;
                 }
-        else if (source)
-                r = read_full_file_full(
-                                read_dfd, source,
-                                UINT64_MAX,
-                                maxsz,
-                                flags,
-                                bindname,
-                                &data, &size);
-        else
+        else if (source) {
+                r = connect_socket ? credential_source_is_varlink(read_dfd, source) : false;
+                if (r > 0)
+                        r = acquire_credential_varlink(read_dfd, source, bindname, id, maxsz, flags, &data, &size);
+                else if (r == 0)
+                        r = read_full_file_full(
+                                        read_dfd, source,
+                                        UINT64_MAX,
+                                        maxsz,
+                                        flags,
+                                        bindname,
+                                        &data, &size);
+        } else
                 assert_not_reached();
 
         if (r == -ENOENT) {
