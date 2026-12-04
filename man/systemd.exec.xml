@@ -4190,6 +4190,20 @@ StandardInputData=V2XigLJyZSBubyBzdHJhbmdlcnMgdG8gbG92ZQpZb3Uga25vdyB0aGUgcnVsZX
         functionality is useful for using a single listening socket to serve credentials to multiple
         consumers.</para>
 
+        <para>If the referenced <constant>AF_UNIX</constant> socket inode carries the
+        <literal>user.varlink</literal> extended attribute set to <literal>entrypoint</literal> (as done by
+        Varlink services that listen on it), the service manager instead talks Varlink to it: it calls
+        <function>io.systemd.ResourceProvider.AcquireResource()</function> with the credential ID as the
+        <varname>name</varname> parameter, and after the connection is upgraded reads the credential data
+        from it until the provider closes it. If the provider announces a size, a mismatch is treated as a
+        truncated transfer. The connection originates from the same abstract namespace socket name as
+        described above. If the provider replies with the
+        <constant>io.systemd.ResourceProvider.NoSuchResource</constant> error, the credential is considered
+        missing, i.e. the unit fails to start, unless a fallback is configured with
+        <varname>SetCredential=</varname>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v264"/>
+
         <para>For further information see <ulink url="https://systemd.io/CREDENTIALS">System and Service
         Credentials</ulink> documentation.</para>
 

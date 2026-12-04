@@ -71,7 +71,10 @@ Within unit files, there are the following settings to configure service
 credentials.
 
 1. `LoadCredential=` may be used to load a credential from disk, from an
-   `AF_UNIX` socket, or propagate them from a system credential.
+   `AF_UNIX` socket, or propagate them from a system credential. If the socket
+   is a Varlink entrypoint, the credential is acquired via the
+   `io.systemd.ResourceProvider.AcquireResource()` call, which lets the provider
+   report a missing credential with the `NoSuchResource` error.
 
 2. `ImportCredential=` may be used to load one or more (optionally encrypted)
    credentials from disk or from the credential stores.
