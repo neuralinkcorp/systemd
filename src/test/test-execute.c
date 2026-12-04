@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 #include "sd-event.h"
+#include "sd-json.h"
+#include "sd-varlink.h"
 
 #include "argv-util.h"
 #include "build-path.h"
@@ -22,6 +24,7 @@
 #include "fd-util.h"
 #include "fileio.h"
 #include "fs-util.h"
+#include "io-util.h"
 #include "libmount-util.h"
 #include "manager.h"
 #include "mkdir.h"
@@ -32,6 +35,7 @@
 #include "seccomp-util.h"
 #include "service.h"
 #include "signal-util.h"
+#include "socket-util.h"
 #include "stat-util.h"
 #include "static-destruct.h"
 #include "strv.h"
@@ -39,6 +43,7 @@
 #include "tests.h"
 #include "unit.h"
 #include "user-util.h"
+#include "varlink-io.systemd.ResourceProvider.h"
 #include "virt.h"
 
 #define PRIVATE_UNIT_DIR "/run/test-execute-unit-dir"
@@ -373,10 +378,65 @@ static void test_exec_cpuaffinity(Manager *m) {
         test(m, "exec-cpuaffinity3.service", 0, CLD_EXITED);
 }
 
+static int vl_method_acquire_resource(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *reply = NULL;
+        _cleanup_close_ int output_fd = -EBADF;
+        const char *name = NULL;
+        int r;
+
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "name", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, 0, SD_JSON_MANDATORY },
+                {},
+        };
+
+        r = sd_varlink_dispatch(link, parameters, dispatch_table, &name);
+        if (r != 0)
+                return r;
+
+        if (!streq(name, "test-execute.varlink-credential"))
+                return sd_varlink_error(link, "io.systemd.ResourceProvider.NoSuchResource", /* parameters= */ NULL);
+
+        ASSERT_OK(sd_json_buildo(&reply, SD_JSON_BUILD_PAIR_UNSIGNED("size", STRLEN("foo"))));
+        ASSERT_OK(sd_varlink_reply_and_upgrade(link, reply, /* ret_input_fd= */ NULL, &output_fd));
+
+        return loop_write(output_fd, "foo", STRLEN("foo"));
+}
+
 static void test_exec_credentials(Manager *m) {
+        _cleanup_(pidref_done_sigkill_wait) PidRef server = PIDREF_NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        int r;
+
         test(m, "exec-set-credential.service", 0, CLD_EXITED);
         test(m, "exec-load-credential.service", 0, CLD_EXITED);
         test(m, "exec-credentials-dir-specifier.service", 0, CLD_EXITED);
+
+        /* Varlink entrypoints are recognized by an xattr on the socket inode */
+        if (ASSERT_OK(socket_xattr_supported()) == 0) {
+                log_notice("Sockets do not support xattrs, skipping LoadCredential= tests with Varlink.");
+                return;
+        }
+
+        ASSERT_OK(sd_varlink_server_new(&s, SD_VARLINK_SERVER_UPGRADABLE));
+        ASSERT_OK(sd_varlink_server_add_interface(s, &vl_interface_io_systemd_ResourceProvider));
+        ASSERT_OK(sd_varlink_server_bind_method(s, "io.systemd.ResourceProvider.AcquireResource", vl_method_acquire_resource));
+        ASSERT_OK(sd_varlink_server_listen_address(s, "/tmp/test-exec-load-credential-varlink.sock", 0600));
+
+        r = ASSERT_OK(pidref_safe_fork("(credential-server)", FORK_DEATHSIG_SIGKILL|FORK_LOG, &server));
+        if (r == 0) {
+                _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+
+                ASSERT_OK(sd_event_new(&e));
+                ASSERT_OK(sd_varlink_server_attach_event(s, e, /* priority= */ 0));
+                ASSERT_OK(sd_event_loop(e));
+                _exit(EXIT_FAILURE);
+        }
+
+        test(m, "exec-load-credential-varlink.service", 0, CLD_EXITED);
+        test(m, "exec-load-credential-varlink-missing.service", EXIT_CREDENTIALS, CLD_EXITED);
+        test(m, "exec-load-credential-varlink-fallback.service", 0, CLD_EXITED);
+
+        (void) unlink("/tmp/test-exec-load-credential-varlink.sock");
 }
 
 static void test_exec_workingdirectory(Manager *m) {
